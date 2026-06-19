@@ -1508,7 +1508,7 @@ function renderNotes(notes){
     const tagsHtml=n.tags?n.tags.split(',').map(t=>t.trim()).filter(Boolean).map(t=>tagBadgeHtml(t)).join(''):'';
     return `
     <div class="note-card">
-      <div class="note-card-header">
+      <div class="note-header">
         <span class="note-category-badge note-cat-${cat}">${icon} ${escHtml(cat)}</span>
         <button class="card-edit" onclick="openNoteEdit(${n.row})" aria-label="수정">⋯</button>
       </div>
