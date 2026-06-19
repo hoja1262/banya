@@ -512,6 +512,13 @@
     overflow-y:auto;
   }
   .filter-row.collapsed{display:none;}
+  /* 메모 탭의 카테고리 필터는 인라인 위치 (검색 드롭다운과 다름) */
+  #note-filter-row{
+    position:static;
+    margin:14px 0 8px;
+    box-shadow:none;
+  }
+  #note-filter-row.collapsed{display:flex;}
   .filter-label{
     font-size:11px;
     color:var(--text3);
