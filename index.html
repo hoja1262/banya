@@ -1112,8 +1112,9 @@ document.addEventListener('click',e=>{
     if(fr&&!fr.classList.contains('collapsed')){
       fr.classList.add('collapsed');
       document.getElementById('main-tabs').style.display='';
-      // 필터 적용 안 됐을 때만 다시 5개로 (필터 적용 중이면 그대로 유지)
-      if(!activeTagFilters.length){currentLimit=4;renderCards(allItems,{limit:currentLimit});}
+      // 필터/검색 모두 적용 안 됐을 때만 카드 리셋
+      const searchActive=document.getElementById('search-banner').classList.contains('show');
+      if(!activeTagFilters.length&&!searchActive){currentLimit=4;renderCards(allItems,{limit:currentLimit});}
       renderFilterTags();
     }
   }
