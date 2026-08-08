@@ -1047,10 +1047,9 @@ function switchTab(tab,el){
   // 탭 전환 시 태그 필터 접기 + 다시 그리기 (탭별로 다른 태그 보이게)
   const filterRow=document.getElementById('filter-row');
   if(filterRow){filterRow.classList.add('collapsed');renderFilterTags();}
-  // 탭 전환 시 검색어 유지 - 전환된 탭에서 같은 검색어로 재검색
-  const q=document.getElementById('global-search').value.trim();
-  if(tab==='notes'){loadNotes();if(q&&notesLoaded)doSearch(q);}
-  else if(q)doSearch(q);
+  // 탭 전환 시 검색어/필터 유지 - 전환된 탭에서 같은 조건으로 다시 적용
+  if(tab==='notes'){loadNotes();if(notesLoaded)refreshView();}
+  else refreshView();
 }
 
 function showToast(msg){const t=document.getElementById('toast-msg');t.textContent=msg;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2500);}
@@ -1261,14 +1260,10 @@ function toggleFilter(tag){
 }
 function clearTagFilters(){activeTagFilters=[];renderFilterTags();applyTagFilter();}
 function applyTagFilter(){
-  if(!activeTagFilters.length){renderCards(allItems);return;}
-  // AND 매칭: 선택한 태그 모두 포함하는 항목만
-  const filtered=allItems.filter(item=>{
-    if(!item.tags)return false;
-    const itemTags=item.tags.split(',').map(t=>t.trim());
-    return activeTagFilters.every(t=>itemTags.includes(t));
-  });
-  renderCards(filtered);
+  // 검색어가 있으면 검색 결과와 교집합, 없으면 태그 필터만 적용
+  const q=document.getElementById('global-search').value.trim();
+  if(!q&&!activeTagFilters.length){renderCards(allItems);return;}
+  refreshView();
 }
 function toggleFilterRow(){
   const row=document.getElementById('filter-row');
@@ -1301,24 +1296,54 @@ function globalSearch(q){
 function doSearch(q){
   q=q.trim();
   if(!q){clearSearch();return;}
+  refreshView();
+}
+// 검색어 + 태그 필터 + 카테고리를 교집합으로 적용해 현재 탭을 다시 그림
+function matchesTags(tagStr){
+  if(!activeTagFilters.length)return true;
+  if(!tagStr)return false;
+  const ts=tagStr.split(',').map(t=>t.trim());
+  return activeTagFilters.every(t=>ts.includes(t));
+}
+function refreshView(){
+  const q=document.getElementById('global-search').value.trim();
   const ql=q.toLowerCase();
-  activeTagFilters=[];renderFilterTags();
   const notesTabActive=document.getElementById('tab-notes').classList.contains('active');
   if(notesTabActive){
-    // 메모 탭: 메모만 검색
-    document.getElementById('note-form-card').style.display='none';
-    const noteMatches=allNotes.filter(n=>(n.body||'').toLowerCase().includes(ql)||(n.tags||'').toLowerCase().includes(ql)||(n.category||'').toLowerCase().includes(ql));
-    document.getElementById('note-search-banner-text').textContent=`"${q}" 검색 결과 ${noteMatches.length}개`;
-    document.getElementById('note-search-banner').classList.add('show');
-    if(noteMatches.length)renderNotes(noteMatches);
-    else{document.getElementById('note-count-label').textContent='';document.getElementById('notes-list').innerHTML='<div class="status-msg">검색 결과가 없습니다</div>';}
+    // 메모 탭: 검색어 ∩ 카테고리 ∩ 태그
+    let notes=allNotes;
+    if(ql)notes=notes.filter(n=>(n.body||'').toLowerCase().includes(ql)||(n.tags||'').toLowerCase().includes(ql)||(n.category||'').toLowerCase().includes(ql));
+    if(activeNoteCategory)notes=notes.filter(n=>n.category===activeNoteCategory);
+    notes=notes.filter(n=>matchesTags(n.tags));
+    if(q){
+      document.getElementById('note-form-card').style.display='none';
+      document.getElementById('note-search-banner-text').textContent=`"${q}" 검색 결과 ${notes.length}개`;
+      document.getElementById('note-search-banner').classList.add('show');
+    }else{
+      document.getElementById('note-form-card').style.display='';
+      document.getElementById('note-search-banner').classList.remove('show');
+    }
+    if(notes.length)renderNotes(notes);
+    else{
+      document.getElementById('note-count-label').textContent='';
+      document.getElementById('notes-list').innerHTML='<div class="status-msg">'+((q||activeNoteCategory||activeTagFilters.length)?'검색 결과가 없습니다':'아직 작성한 메모가 없습니다')+'</div>';
+    }
   }else{
-    // 링크 탭: 링크만 검색
-    document.getElementById('add-form-card').style.display='none';
-    const linkMatches=allItems.filter(item=>(item.title||'').toLowerCase().includes(ql)||(item.tags||'').toLowerCase().includes(ql)||(item.memo||'').toLowerCase().includes(ql)||(item.url||'').toLowerCase().includes(ql));
-    document.getElementById('search-banner-text').textContent=`"${q}" 검색 결과 ${linkMatches.length}개`;
-    document.getElementById('search-banner').classList.add('show');
-    renderSearchCards(linkMatches);
+    // 링크 탭: 검색어 ∩ 태그
+    let items=allItems;
+    if(ql)items=items.filter(item=>(item.title||'').toLowerCase().includes(ql)||(item.tags||'').toLowerCase().includes(ql)||(item.memo||'').toLowerCase().includes(ql)||(item.url||'').toLowerCase().includes(ql));
+    items=items.filter(item=>matchesTags(item.tags));
+    if(q){
+      document.getElementById('add-form-card').style.display='none';
+      document.getElementById('search-banner-text').textContent=`"${q}" 검색 결과 ${items.length}개`;
+      document.getElementById('search-banner').classList.add('show');
+      renderSearchCards(items);
+    }else{
+      document.getElementById('add-form-card').style.display='';
+      document.getElementById('search-banner').classList.remove('show');
+      if(activeTagFilters.length)renderCards(items);
+      else renderCards(allItems,{limit:currentLimit});
+    }
   }
 }
 function renderSearchCards(linkItems){
@@ -1338,9 +1363,7 @@ function clearSearch(){
   document.getElementById('add-form-card').style.display='';
   document.getElementById('note-form-card').style.display='';
   activeTagFilters=[];renderFilterTags();
-  const notesTabActive=document.getElementById('tab-notes').classList.contains('active');
-  if(notesTabActive){renderNoteFilters();renderNotes(activeNoteCategory?allNotes.filter(n=>n.category===activeNoteCategory):allNotes);}
-  else{renderCards(allItems,{limit:currentLimit});}
+  refreshView();
 }
 
 // ── 미리보기 모달 ──
@@ -1496,10 +1519,8 @@ async function loadNotes(){
     allNotes.forEach(n=>{if(n.tags)n.tags.split(',').map(t=>t.trim()).filter(Boolean).forEach(t=>getTagColor(t));});
     notesLoaded=true;
     renderNoteFilters();
-    // 검색 중이면 새 데이터로 검색 결과 다시 적용
-    const q=document.getElementById('global-search').value.trim();
-    if(q)doSearch(q);
-    else renderNotes(activeNoteCategory?allNotes.filter(n=>n.category===activeNoteCategory):allNotes);
+    // 검색어/카테고리/태그 필터 상태를 유지하며 새 데이터로 다시 그림
+    refreshView();
   }catch(e){document.getElementById('notes-list').innerHTML='<div class="status-msg">불러오기 실패. 새로고침해주세요.</div>';}
 }
 
@@ -1522,7 +1543,7 @@ function renderNoteFilters(){
 function toggleNoteCategory(cat){
   activeNoteCategory=activeNoteCategory===cat?null:cat;
   renderNoteFilters();
-  renderNotes(activeNoteCategory?allNotes.filter(n=>n.category===activeNoteCategory):allNotes);
+  refreshView();
 }
 
 // 메모 카드 렌더링
