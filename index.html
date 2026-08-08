@@ -1047,9 +1047,10 @@ function switchTab(tab,el){
   // 탭 전환 시 태그 필터 접기 + 다시 그리기 (탭별로 다른 태그 보이게)
   const filterRow=document.getElementById('filter-row');
   if(filterRow){filterRow.classList.add('collapsed');renderFilterTags();}
-  // 탭 전환 시 검색 상태 초기화 (이전 탭 검색 결과가 남지 않게)
-  if(document.getElementById('global-search').value)clearSearch();
-  if(tab==='notes')loadNotes();
+  // 탭 전환 시 검색어 유지 - 전환된 탭에서 같은 검색어로 재검색
+  const q=document.getElementById('global-search').value.trim();
+  if(tab==='notes'){loadNotes();if(q&&notesLoaded)doSearch(q);}
+  else if(q)doSearch(q);
 }
 
 function showToast(msg){const t=document.getElementById('toast-msg');t.textContent=msg;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2500);}
@@ -1495,7 +1496,10 @@ async function loadNotes(){
     allNotes.forEach(n=>{if(n.tags)n.tags.split(',').map(t=>t.trim()).filter(Boolean).forEach(t=>getTagColor(t));});
     notesLoaded=true;
     renderNoteFilters();
-    renderNotes(activeNoteCategory?allNotes.filter(n=>n.category===activeNoteCategory):allNotes);
+    // 검색 중이면 새 데이터로 검색 결과 다시 적용
+    const q=document.getElementById('global-search').value.trim();
+    if(q)doSearch(q);
+    else renderNotes(activeNoteCategory?allNotes.filter(n=>n.category===activeNoteCategory):allNotes);
   }catch(e){document.getElementById('notes-list').innerHTML='<div class="status-msg">불러오기 실패. 새로고침해주세요.</div>';}
 }
 
