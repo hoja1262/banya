@@ -789,7 +789,7 @@
   <!-- 파일 탭 -->
   <!-- 메모 탭 -->
   <div class="tab-content" id="tab-notes">
-    <div class="form-card">
+    <div class="form-card" id="note-form-card">
       <div class="form-title">새 메모 작성</div>
       <div class="form-grid">
         <div class="form-group full">
@@ -819,6 +819,10 @@
       <div class="form-actions">
         <button class="btn btn-primary" id="note-save-btn" onclick="saveNote()">저장하기</button>
       </div>
+    </div>
+    <div class="search-mode-banner" id="note-search-banner">
+      <span class="search-mode-text" id="note-search-banner-text"></span>
+      <button class="search-mode-clear" onclick="clearSearch()">✕ 검색 초기화</button>
     </div>
     <div class="filter-row" id="note-filter-row"><span class="filter-label">카테고리</span></div>
     <div class="count-label" id="note-count-label"></div>
@@ -1043,6 +1047,8 @@ function switchTab(tab,el){
   // 탭 전환 시 태그 필터 접기 + 다시 그리기 (탭별로 다른 태그 보이게)
   const filterRow=document.getElementById('filter-row');
   if(filterRow){filterRow.classList.add('collapsed');renderFilterTags();}
+  // 탭 전환 시 검색 상태 초기화 (이전 탭 검색 결과가 남지 않게)
+  if(document.getElementById('global-search').value)clearSearch();
   if(tab==='notes')loadNotes();
 }
 
@@ -1295,17 +1301,24 @@ function doSearch(q){
   q=q.trim();
   if(!q){clearSearch();return;}
   const ql=q.toLowerCase();
-  document.getElementById('add-form-card').style.display='none';
-  document.querySelectorAll('.tab').forEach(t=>t.classList.remove('active'));
-  document.querySelectorAll('.tab-content').forEach(t=>t.classList.remove('active'));
-  document.getElementById('tab-links').classList.add('active');
-  document.querySelector('.tab').classList.add('active');
   activeTagFilters=[];renderFilterTags();
-  const linkMatches=allItems.filter(item=>(item.title||'').toLowerCase().includes(ql)||(item.tags||'').toLowerCase().includes(ql)||(item.memo||'').toLowerCase().includes(ql)||(item.url||'').toLowerCase().includes(ql));
-  const banner=document.getElementById('search-banner');
-  document.getElementById('search-banner-text').textContent=`"${q}" 검색 결과 ${linkMatches.length}개`;
-  banner.classList.add('show');
-  renderSearchCards(linkMatches);
+  const notesTabActive=document.getElementById('tab-notes').classList.contains('active');
+  if(notesTabActive){
+    // 메모 탭: 메모만 검색
+    document.getElementById('note-form-card').style.display='none';
+    const noteMatches=allNotes.filter(n=>(n.body||'').toLowerCase().includes(ql)||(n.tags||'').toLowerCase().includes(ql)||(n.category||'').toLowerCase().includes(ql));
+    document.getElementById('note-search-banner-text').textContent=`"${q}" 검색 결과 ${noteMatches.length}개`;
+    document.getElementById('note-search-banner').classList.add('show');
+    if(noteMatches.length)renderNotes(noteMatches);
+    else{document.getElementById('note-count-label').textContent='';document.getElementById('notes-list').innerHTML='<div class="status-msg">검색 결과가 없습니다</div>';}
+  }else{
+    // 링크 탭: 링크만 검색
+    document.getElementById('add-form-card').style.display='none';
+    const linkMatches=allItems.filter(item=>(item.title||'').toLowerCase().includes(ql)||(item.tags||'').toLowerCase().includes(ql)||(item.memo||'').toLowerCase().includes(ql)||(item.url||'').toLowerCase().includes(ql));
+    document.getElementById('search-banner-text').textContent=`"${q}" 검색 결과 ${linkMatches.length}개`;
+    document.getElementById('search-banner').classList.add('show');
+    renderSearchCards(linkMatches);
+  }
 }
 function renderSearchCards(linkItems){
   const grid=document.getElementById('content-grid');
@@ -1320,8 +1333,13 @@ function renderSearchCards(linkItems){
 function clearSearch(){
   document.getElementById('global-search').value='';
   document.getElementById('search-banner').classList.remove('show');
+  document.getElementById('note-search-banner').classList.remove('show');
   document.getElementById('add-form-card').style.display='';
-  activeTagFilters=[];renderFilterTags();renderCards(allItems,{limit:currentLimit});
+  document.getElementById('note-form-card').style.display='';
+  activeTagFilters=[];renderFilterTags();
+  const notesTabActive=document.getElementById('tab-notes').classList.contains('active');
+  if(notesTabActive){renderNoteFilters();renderNotes(activeNoteCategory?allNotes.filter(n=>n.category===activeNoteCategory):allNotes);}
+  else{renderCards(allItems,{limit:currentLimit});}
 }
 
 // ── 미리보기 모달 ──

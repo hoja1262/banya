@@ -5,3 +5,4 @@ Thumbs.db
 .idea/
 *.swp
 auto-sync.log
+.claude/
