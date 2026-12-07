@@ -296,6 +296,30 @@
   .tag-dot{width:8px;height:8px;border-radius:50%;}
   .tag-cnt{margin-left:auto;color:var(--text3);font-size:11px;}
 
+  /* ─────── 추천 태그 버튼 ─────── */
+  .tag-suggest{display:flex;flex-wrap:wrap;gap:5px;align-items:center;margin-top:6px;}
+  .tag-suggest:empty{display:none;}
+  .tag-suggest-label{font-size:11px;color:var(--text3);margin-right:2px;}
+  .tag-sug{
+    all:unset;
+    display:inline-flex;
+    align-items:center;
+    gap:5px;
+    padding:6px 11px;
+    border:1px solid var(--border);
+    border-radius:16px;
+    background:var(--bg);
+    color:var(--text2);
+    font-size:12px;
+    line-height:1.3;
+    cursor:pointer;
+    transition:background .12s,border-color .12s;
+    -webkit-tap-highlight-color:transparent;
+  }
+  .tag-sug:hover{background:var(--bg2);border-color:var(--text3);}
+  .tag-sug:active{transform:scale(.96);}
+  .tag-sug .tag-dot{width:7px;height:7px;flex:none;}
+
   /* ─────── 자동 태그 미리보기 ─────── */
   .auto-tags-preview{display:flex;flex-wrap:wrap;gap:5px;margin-top:4px;}
   .auto-tag-badge{padding:2px 8px;border-radius:14px;font-size:11px;color:#fff;}
@@ -1115,6 +1139,7 @@ async function loadAll(){
 function rerender(){
   renderFilterTags();
   renderNoteFilters();
+  renderAllTagSuggests();
   const notesTab=document.getElementById('tab-notes').classList.contains('active');
   const q=document.getElementById('global-search').value.trim();
   const expanded=!document.getElementById('filter-row').classList.contains('collapsed');
@@ -1220,45 +1245,144 @@ function switchTab(tab,el){
 }
 
 // ── 태그 ──
+// 태그 입력칸 네 곳(링크 추가/수정, 메모 추가/수정)이 같은 코드를 쓴다
+const TAG_FIELDS={
+  'tag-box':{input:'tag-real',dd:'tag-dropdown',remove:'removeTag',notes:false,get:()=>currentTags},
+  'edit-tag-box':{input:'edit-tag-real',dd:'edit-tag-dropdown',remove:'removeEditTag',notes:false,get:()=>editTags},
+  'nt-tag-box':{input:'nt-tag-real',dd:'nt-tag-dropdown',remove:'removeNoteTag',notes:true,get:()=>currentNoteTags},
+  'edit-nt-tag-box':{input:'edit-nt-tag-real',dd:'edit-nt-tag-dropdown',remove:'removeEditNoteTag',notes:true,get:()=>editNoteTags}
+};
+const SUGGEST_MAX=8;      // 추천 버튼 개수
+const SUGGEST_RECENT=100; // "요즘" 쓰는 태그를 볼 최근 항목 수
+
 function renderTagPills(boxId,tags,removeFunc){
   const box=document.getElementById(boxId);const input=box.querySelector('.tag-input-real');
   box.querySelectorAll('.tag-pill').forEach(p=>p.remove());
   tags.forEach((tag,i)=>{const pill=document.createElement('span');pill.className='tag-pill';pill.style.background=getTagColor(tag);pill.innerHTML=`${escHtml(tag)}<button class="remove" onclick="${removeFunc}(${i})">×</button>`;box.insertBefore(pill,input);});
+  renderTagSuggest(boxId);
 }
 function tagBadgeHtml(tag){return`<span class="tag-badge" style="background:${getTagColor(tag)}">${escHtml(tag)}</span>`;}
-function onTagInput(val){showTagDropdown('tag-dropdown',val,currentTags,addTag);}
-function onTagKey(e){
-  if(e.key==='Enter'||e.key===','||e.key===' '){e.preventDefault();const v=e.target.value.trim().replace(/,$/,'');if(v)addTag(v);}
-  if(e.key==='Backspace'&&!e.target.value&&currentTags.length){currentTags.pop();renderTagPills('tag-box',currentTags,'removeTag');}
+
+function tagFieldAdd(boxId,tag){
+  const f=TAG_FIELDS[boxId],tags=f.get();
+  tag=String(tag).trim().replace(/,+$/,'').trim();
+  document.getElementById(f.input).value='';
+  document.getElementById(f.dd).classList.remove('show');
+  if(!tag||tags.includes(tag))return;
+  tags.push(tag);getTagColor(tag);
+  renderTagPills(boxId,tags,f.remove);
 }
-function onTagBlur(e){
+function tagFieldRemove(boxId,i){const f=TAG_FIELDS[boxId];f.get().splice(i,1);renderTagPills(boxId,f.get(),f.remove);}
+function tagFieldInput(boxId,val){
+  const f=TAG_FIELDS[boxId];
+  // 스페이스나 쉼표로 끝나면 태그로 확정 (한글 입력기·휴대폰 키보드에서도 동작하도록 글자 기준으로 판단)
+  if(/[\s,]$/.test(val)&&val.trim().replace(/,+$/,'').trim()){tagFieldAdd(boxId,val);return;}
+  showTagDropdown(f.dd,val.trim(),f.get(),t=>tagFieldAdd(boxId,t),f.notes);
+}
+function tagFieldKey(boxId,e){
+  if(e.isComposing)return; // 한글 조합 중에는 건드리지 않는다 (마지막 글자 중복 방지)
+  const f=TAG_FIELDS[boxId],tags=f.get();
+  if(e.key==='Enter'||e.key===','||e.key===' '){e.preventDefault();const v=e.target.value.trim().replace(/,$/,'');if(v)tagFieldAdd(boxId,v);}
+  if(e.key==='Backspace'&&!e.target.value&&tags.length){tags.pop();renderTagPills(boxId,tags,f.remove);}
+}
+function tagFieldBlur(boxId,e){
   const input=e.target;
   // 150ms 지연: 드롭다운 항목 클릭이 먼저 처리되도록
-  setTimeout(()=>{
-    const v=input.value.trim().replace(/,$/,'');
-    if(v){addTag(v);input.value='';}
-  },150);
+  setTimeout(()=>{const v=input.value.trim().replace(/,$/,'');if(v)tagFieldAdd(boxId,v);},150);
 }
-function addTag(tag){tag=tag.trim();if(!tag||currentTags.includes(tag))return;currentTags.push(tag);getTagColor(tag);renderTagPills('tag-box',currentTags,'removeTag');document.getElementById('tag-real').value='';document.getElementById('tag-dropdown').classList.remove('show');}
-function removeTag(i){currentTags.splice(i,1);renderTagPills('tag-box',currentTags,'removeTag');}
-function onEditTagInput(val){showTagDropdown('edit-tag-dropdown',val,editTags,addEditTag);}
-function onEditTagKey(e){
-  if(e.key==='Enter'||e.key===','||e.key===' '){e.preventDefault();const v=e.target.value.trim().replace(/,$/,'');if(v)addEditTag(v);}
-  if(e.key==='Backspace'&&!e.target.value&&editTags.length){editTags.pop();renderTagPills('edit-tag-box',editTags,'removeEditTag');}
+
+// 추천 태그 계산: 이미 고른 태그와 "함께 쓰던" 태그를 먼저, 모자라면 요즘 자주 쓰는 태그로 채운다
+function suggestTags(selected,notesOnly,limit){
+  const src=notesOnly?allNotes:allItems;
+  const cnt={},recent={},co={};
+  const sel=selected.filter(t=>t);
+  src.forEach((x,i)=>{
+    const tags=splitTags(x.tags);
+    tags.forEach(t=>{cnt[t]=(cnt[t]||0)+1;if(i<SUGGEST_RECENT)recent[t]=(recent[t]||0)+1;});
+    sel.forEach(s=>{
+      if(!tags.includes(s))return;
+      const m=co[s]||(co[s]={});
+      tags.forEach(t=>{if(t!==s)m[t]=(m[t]||0)+1;});
+    });
+  });
+  const total=src.length||1;
+  const cands=Object.keys(cnt).filter(t=>!sel.includes(t)&&!ALL_AUTO_TAGS.has(t));
+  const related={};
+  sel.forEach(s=>{
+    const n=cnt[s]||0,m=co[s];
+    if(!n||!m)return;
+    const w=ALL_AUTO_TAGS.has(s)?0.35:1; // 유튜브·인스타그램 같은 자동 태그는 약하게만 반영
+    const minCo=n>=5?2:1;                 // 우연히 한 번 겹친 것은 제외
+    Object.keys(m).forEach(t=>{
+      if(m[t]<minCo||!cands.includes(t))return;
+      const cond=m[t]/n;                          // s를 쓴 항목 중 t도 쓴 비율
+      const lift=Math.min(cond/(cnt[t]/total),9); // 평소보다 얼마나 더 자주 같이 쓰는지
+      related[t]=(related[t]||0)+w*cond*Math.sqrt(lift);
+    });
+  });
+  const base=t=>cnt[t]/total+2*(recent[t]||0)/Math.min(SUGGEST_RECENT,total);
+  const byBase=(a,b)=>base(b)-base(a)||a.localeCompare(b,'ko');
+  const rel=Object.keys(related).sort((a,b)=>related[b]-related[a]||byBase(a,b)).slice(0,limit);
+  const rest=cands.filter(t=>!rel.includes(t)).sort(byBase).slice(0,limit-rel.length);
+  return{tags:rel.concat(rest),related:rel.length};
 }
-function onEditTagBlur(e){
-  const input=e.target;
-  setTimeout(()=>{
-    const v=input.value.trim().replace(/,$/,'');
-    if(v){addEditTag(v);input.value='';}
-  },150);
+function renderTagSuggest(boxId){
+  const f=TAG_FIELDS[boxId];if(!f)return;
+  const box=document.getElementById(boxId);if(!box)return;
+  const wrap=box.closest('.tag-input-wrap');
+  let row=wrap.querySelector('.tag-suggest');
+  if(!row){
+    row=document.createElement('div');row.className='tag-suggest';
+    row.onmousedown=e=>e.preventDefault(); // 버튼이나 그 사이를 눌러도 입력칸 포커스(키보드 상태)를 그대로 둔다
+    box.insertAdjacentElement('afterend',row);
+  }
+  const s=suggestTags(f.get(),f.notes,SUGGEST_MAX);
+  row.innerHTML='';
+  if(!s.tags.length)return;
+  const label=document.createElement('span');
+  label.className='tag-suggest-label';
+  label.textContent=s.related?'함께 쓰던 태그':'자주 쓰는 태그';
+  row.appendChild(label);
+  s.tags.forEach(tag=>{
+    const b=document.createElement('button');
+    b.type='button';b.className='tag-sug';
+    b.innerHTML=`<span class="tag-dot" style="background:${getTagColor(tag)}"></span>${escHtml(tag)}`;
+    b.onclick=()=>tagFieldAdd(boxId,tag);
+    row.appendChild(b);
+  });
 }
-function addEditTag(tag){tag=tag.trim();if(!tag||editTags.includes(tag))return;editTags.push(tag);getTagColor(tag);renderTagPills('edit-tag-box',editTags,'removeEditTag');document.getElementById('edit-tag-real').value='';document.getElementById('edit-tag-dropdown').classList.remove('show');}
-function removeEditTag(i){editTags.splice(i,1);renderTagPills('edit-tag-box',editTags,'removeEditTag');}
-function showTagDropdown(ddId,val,excludeTags,addFunc){
-  const dd=document.getElementById(ddId);const tagMap=getTagMap();
-  const sorted=Object.entries(tagMap).sort((a,b)=>a[0].localeCompare(b[0],'ko'));
-  const filtered=sorted.filter(([t])=>!excludeTags.includes(t)&&(!val||t.includes(val)));
+function renderAllTagSuggests(){Object.keys(TAG_FIELDS).forEach(renderTagSuggest);}
+
+// 예전 이름 유지 (HTML과 다른 코드에서 이 이름으로 부른다)
+function onTagInput(val){tagFieldInput('tag-box',val);}
+function onTagKey(e){tagFieldKey('tag-box',e);}
+function onTagBlur(e){tagFieldBlur('tag-box',e);}
+function addTag(tag){tagFieldAdd('tag-box',tag);}
+function removeTag(i){tagFieldRemove('tag-box',i);}
+function onEditTagInput(val){tagFieldInput('edit-tag-box',val);}
+function onEditTagKey(e){tagFieldKey('edit-tag-box',e);}
+function onEditTagBlur(e){tagFieldBlur('edit-tag-box',e);}
+function addEditTag(tag){tagFieldAdd('edit-tag-box',tag);}
+function removeEditTag(i){tagFieldRemove('edit-tag-box',i);}
+function onNoteTagInput(val){tagFieldInput('nt-tag-box',val);}
+function onNoteTagKey(e){tagFieldKey('nt-tag-box',e);}
+function onNoteTagBlur(e){tagFieldBlur('nt-tag-box',e);}
+function addNoteTag(tag){tagFieldAdd('nt-tag-box',tag);}
+function removeNoteTag(i){tagFieldRemove('nt-tag-box',i);}
+function onEditNoteTagInput(val){tagFieldInput('edit-nt-tag-box',val);}
+function onEditNoteTagKey(e){tagFieldKey('edit-nt-tag-box',e);}
+function onEditNoteTagBlur(e){tagFieldBlur('edit-nt-tag-box',e);}
+function addEditNoteTag(tag){tagFieldAdd('edit-nt-tag-box',tag);}
+function removeEditNoteTag(i){tagFieldRemove('edit-nt-tag-box',i);}
+
+// 입력 중 추천 목록: 앞글자가 맞는 태그 먼저, 그다음 많이 쓴 순
+function showTagDropdown(ddId,val,excludeTags,addFunc,notesOnly){
+  const dd=document.getElementById(ddId);const tagMap=getTagMap(notesOnly);
+  const q=(val||'').toLowerCase();
+  const rank=t=>{const l=t.toLowerCase();return !q?0:l===q?0:l.startsWith(q)?1:2;};
+  const filtered=Object.entries(tagMap)
+    .filter(([t])=>!excludeTags.includes(t)&&(!q||t.toLowerCase().includes(q)))
+    .sort((a,b)=>rank(a[0])-rank(b[0])||b[1]-a[1]||a[0].localeCompare(b[0],'ko'));
   if(!filtered.length){dd.classList.remove('show');return;}
   // 태그 글자를 코드에 끼워 넣지 않고, 요소에 직접 연결한다 (특수문자가 들어간 태그도 안전)
   dd.innerHTML='';
@@ -1269,17 +1393,18 @@ function showTagDropdown(ddId,val,excludeTags,addFunc){
     row.onclick=()=>addFunc(tag);
     dd.appendChild(row);
   });
+  dd.scrollTop=0;
   dd.classList.add('show');
 }
-function getTagMap(){
+function getTagMap(notesOnly){
   const m={};
   const count=list=>list.forEach(x=>splitTags(x.tags).forEach(t=>{m[t]=(m[t]||0)+1;}));
   const notesTabActive=document.getElementById('tab-notes')?.classList.contains('active');
-  if(notesTabActive){
-    // 메모 탭: 메모 태그만
+  if(notesOnly===undefined?notesTabActive:notesOnly){
+    // 메모: 메모 태그만
     count(allNotes);
   }else{
-    // 링크 탭 (기본): 링크 + 메모 태그 둘 다
+    // 링크 (기본): 링크 + 메모 태그 둘 다
     count(allItems);count(allNotes);
   }
   return m;
@@ -1611,22 +1736,6 @@ async function deleteFromEdit(){
 document.getElementById('edit-modal').addEventListener('click',e=>{if(e.target===document.getElementById('edit-modal'))closeModal();});
 
 // ── 메모 ──
-// 메모 태그 입력
-function onNoteTagInput(val){showTagDropdown('nt-tag-dropdown',val,currentNoteTags,addNoteTag);}
-function onNoteTagKey(e){
-  if(e.key==='Enter'||e.key===','||e.key===' '){e.preventDefault();const v=e.target.value.trim().replace(/,$/,'');if(v)addNoteTag(v);}
-  if(e.key==='Backspace'&&!e.target.value&&currentNoteTags.length){currentNoteTags.pop();renderTagPills('nt-tag-box',currentNoteTags,'removeNoteTag');}
-}
-function onNoteTagBlur(e){
-  const input=e.target;
-  setTimeout(()=>{
-    const v=input.value.trim().replace(/,$/,'');
-    if(v){addNoteTag(v);input.value='';}
-  },150);
-}
-function addNoteTag(tag){tag=tag.trim();if(!tag||currentNoteTags.includes(tag))return;currentNoteTags.push(tag);getTagColor(tag);renderTagPills('nt-tag-box',currentNoteTags,'removeNoteTag');document.getElementById('nt-tag-real').value='';document.getElementById('nt-tag-dropdown').classList.remove('show');}
-function removeNoteTag(i){currentNoteTags.splice(i,1);renderTagPills('nt-tag-box',currentNoteTags,'removeNoteTag');}
-
 // 메모 저장
 async function saveNote(){
   const body=document.getElementById('nt-body').value.trim();
@@ -1796,22 +1905,6 @@ async function saveNoteEdit(){
   }
 }
 document.getElementById('edit-note-modal').addEventListener('click',e=>{if(e.target===document.getElementById('edit-note-modal'))closeNoteModal();});
-
-// 메모 수정 태그 입력
-function onEditNoteTagInput(val){showTagDropdown('edit-nt-tag-dropdown',val,editNoteTags,addEditNoteTag);}
-function onEditNoteTagKey(e){
-  if(e.key==='Enter'||e.key===','||e.key===' '){e.preventDefault();const v=e.target.value.trim().replace(/,$/,'');if(v)addEditNoteTag(v);}
-  if(e.key==='Backspace'&&!e.target.value&&editNoteTags.length){editNoteTags.pop();renderTagPills('edit-nt-tag-box',editNoteTags,'removeEditNoteTag');}
-}
-function onEditNoteTagBlur(e){
-  const input=e.target;
-  setTimeout(()=>{
-    const v=input.value.trim().replace(/,$/,'');
-    if(v){addEditNoteTag(v);input.value='';}
-  },150);
-}
-function addEditNoteTag(tag){tag=tag.trim();if(!tag||editNoteTags.includes(tag))return;editNoteTags.push(tag);getTagColor(tag);renderTagPills('edit-nt-tag-box',editNoteTags,'removeEditNoteTag');document.getElementById('edit-nt-tag-real').value='';document.getElementById('edit-nt-tag-dropdown').classList.remove('show');}
-function removeEditNoteTag(i){editNoteTags.splice(i,1);renderTagPills('edit-nt-tag-box',editNoteTags,'removeEditNoteTag');}
 
 // ── 유틸 ──
 function getType(url){
