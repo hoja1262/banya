@@ -195,7 +195,7 @@
   }
 
   /* ─────── 입력란 ─────── */
-  input[type="text"],input[type="url"],textarea{
+  input[type="text"],input[type="url"],input[type="password"],textarea{
     background:var(--bg);
     border:1px solid var(--border);
     border-radius:8px;
@@ -586,6 +586,7 @@
     letter-spacing:-0.01em;
   }
   .modal-group{margin-bottom:14px;display:flex;flex-direction:column;gap:5px;}
+  .key-msg{font-size:13px;color:var(--text2);line-height:1.5;margin-bottom:14px;}
   .modal-meta{
     font-size:11px;
     color:var(--text3);
@@ -910,6 +911,22 @@
   </div>
 </div>
 
+<!-- 열쇠 입력 모달 (기기마다 처음 한 번) -->
+<div class="modal-overlay" id="key-modal">
+  <div class="modal">
+    <div class="modal-title">열쇠 입력</div>
+    <div class="key-msg" id="key-msg"></div>
+    <div class="modal-group">
+      <label>열쇠</label>
+      <input type="password" id="key-input" autocomplete="current-password" onkeydown="if(event.key==='Enter')submitKey()">
+    </div>
+    <div class="modal-actions">
+      <div style="flex:1"></div>
+      <button class="btn btn-primary" onclick="submitKey()">확인</button>
+    </div>
+  </div>
+</div>
+
 <!-- 리마인드 토스트 -->
 <div class="remind-toast" id="remind-toast">
   <button class="remind-close" onclick="closeRemind()">×</button>
@@ -951,11 +968,162 @@ function applyRandomPalette(){
 }
 applyRandomPalette();
 
-let allItems=[],activeTagFilters=[],currentTags=[],editTags=[],currentLimit=4;
+// ─────── 상태 ───────
+let allItems=[],allNotes=[],notesLoaded=false,dataLoaded=false;
+let activeTagFilters=[],currentTags=[],editTags=[],currentLimit=4;
+let activeNoteCategory=null,currentNoteTags=[],editNoteTags=[];
+const NOTE_CATEGORIES=['아이디어','명언','영감','음식','일반'];
+const NOTE_CAT_ICONS={'아이디어':'💡','명언':'💬','영감':'✨','음식':'🍔','일반':'📝'};
+
+// ─────── 공통 도우미 ───────
+function escHtml(str){if(str===null||str===undefined)return'';return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
+function splitTags(s){return s?String(s).split(',').map(t=>t.trim()).filter(Boolean):[];}
+function registerTags(list){list.forEach(x=>splitTags(x.tags).forEach(t=>getTagColor(t)));}
+function findItem(id){return allItems.find(x=>x.id===id);}
+function findNote(id){return allNotes.find(x=>x.id===id);}
+function newId(){if(window.crypto&&crypto.randomUUID)return crypto.randomUUID();return'id-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,12);}
+// 오늘 날짜 (기기 시간대 기준 — 예전엔 UTC라 새벽에 저장하면 전날로 찍혔음)
+function today(){const d=new Date();const p=n=>String(n).padStart(2,'0');return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate());}
+function formatDate(d){if(!d)return'';const s=String(d);const m=s.match(/(\d{4})-(\d{2})-(\d{2})/);if(m)return`${m[1]}.${m[2]}.${m[3]}`;return s;}
+function linkifyText(str){if(!str)return'';return escHtml(str).replace(/(https?:\/\/[^\s<]+)/g,'<a href="$1" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:underline;word-break:break-all;">$1</a>');}
+// 링크 열기: http/https만 허용 (javascript: 같은 주소는 열지 않음)
+function openUrl(u){
+  u=String(u||'').trim();
+  if(!u)return;
+  if(!/^https?:\/\//i.test(u)){
+    if(/^[a-z][a-z0-9+.\-]*:/i.test(u)){showToast('열 수 없는 주소입니다');return;}
+    u='https://'+u;
+  }
+  window.open(u,'_blank','noopener');
+}
+let toastTimer=null;
+function showToast(msg){const t=document.getElementById('toast-msg');t.textContent=msg;t.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.classList.remove('show'),2500);}
+
+// ─────── 서버 통신 ───────
+// 모든 요청은 열쇠와 함께 보내고, 서버가 돌려준 결과를 실제로 확인한다
+const KEY_STORE='muse_api_key';
+const CACHE_LINKS='muse_links_v2';
+const CACHE_NOTES='muse_notes_v2';
+let memKey='';
+function getKey(){try{return localStorage.getItem(KEY_STORE)||memKey;}catch(e){return memKey;}}
+function setKey(k){memKey=k;try{localStorage.setItem(KEY_STORE,k);}catch(e){}}
+function apiError(code){const e=new Error(code);e.code=code;return e;}
+const ERR_MSG={
+  no_key:'열쇠를 먼저 입력해주세요',
+  unauthorized:'열쇠가 맞지 않습니다',
+  server_key_not_set:'서버에 열쇠가 설정되지 않았습니다',
+  not_found:'서버에 없는 항목입니다. 새로고침해주세요',
+  busy:'서버가 바쁩니다. 잠시 후 다시 시도해주세요',
+  network:'인터넷 연결을 확인해주세요',
+  bad_response:'서버 응답을 읽지 못했습니다'
+};
+function errText(e){return ERR_MSG[e&&e.code]||'서버 오류';}
+async function api(action,payload){
+  const key=getKey();
+  if(!key){askKey();throw apiError('no_key');}
+  let res;
+  try{
+    // text/plain으로 보내야 브라우저가 사전 확인 요청 없이 바로 보내고, 응답도 읽을 수 있다
+    res=await fetch(API,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(Object.assign({},payload,{key,action}))});
+  }catch(e){throw apiError('network');}
+  let data=null;
+  try{data=await res.json();}catch(e){throw apiError('bad_response');}
+  if(!data||data.ok!==true){
+    const code=(data&&data.error)||'bad_response';
+    if(code==='unauthorized')askKey('열쇠가 맞지 않습니다. 다시 입력해주세요.');
+    throw apiError(code);
+  }
+  return data;
+}
+
+// ─────── 열쇠 입력 ───────
+function askKey(msg){
+  document.getElementById('key-msg').textContent=msg||'이 기기에서 처음 한 번만 입력하면 됩니다.';
+  document.getElementById('key-modal').classList.add('show');
+  setTimeout(()=>document.getElementById('key-input').focus(),50);
+}
+function submitKey(){
+  const inp=document.getElementById('key-input');
+  const v=inp.value.trim();
+  if(!v){inp.focus();return;}
+  setKey(v);
+  inp.value='';
+  document.getElementById('key-modal').classList.remove('show');
+  loadAll();
+}
+
+// ─────── 캐시 ───────
+function forCache(list){return list.filter(x=>!x._pending).map(x=>{const o=Object.assign({},x);delete o._pending;return o;});}
+function saveCache(){
+  try{
+    localStorage.setItem(CACHE_LINKS,JSON.stringify(forCache(allItems)));
+    localStorage.setItem(CACHE_NOTES,JSON.stringify(forCache(allNotes)));
+  }catch(e){}
+}
+function readCache(){
+  try{
+    const l=JSON.parse(localStorage.getItem(CACHE_LINKS)||'null');
+    const n=JSON.parse(localStorage.getItem(CACHE_NOTES)||'null');
+    if(Array.isArray(l)&&Array.isArray(n))return{links:l,notes:n};
+  }catch(e){}
+  return null;
+}
+
+// ─────── 불러오기 (링크 + 메모를 한 번에) ───────
+function setListStatus(html){
+  document.getElementById('content-grid').innerHTML='<div class="status-msg">'+html+'</div>';
+  document.getElementById('notes-list').innerHTML='<div class="status-msg">'+html+'</div>';
+}
+async function loadAll(){
+  // 1. 캐시 즉시 표시 (있으면)
+  let hasData=dataLoaded;
+  if(!hasData){
+    const c=readCache();
+    if(c){
+      allItems=c.links;allNotes=c.notes;notesLoaded=true;hasData=true;
+      registerTags(allItems);registerTags(allNotes);
+      rerender();
+    }
+  }
+  if(!getKey()){
+    if(!hasData)setListStatus('열쇠를 입력하면 불러옵니다');
+    askKey();
+    return;
+  }
+  if(!hasData)setListStatus('<span class="loading"></span> 불러오는 중...');
+  // 2. 서버에서 새 데이터 받기
+  try{
+    const data=await api('load');
+    const links=(data.links||[]).slice().reverse();
+    const notes=(data.notes||[]).slice().reverse();
+    // 저장 중인 항목은 화면에서 사라지지 않게 유지
+    const linkIds=new Set(links.map(x=>x.id)),noteIds=new Set(notes.map(x=>x.id));
+    allItems=allItems.filter(x=>x._pending&&!linkIds.has(x.id)).concat(links);
+    allNotes=allNotes.filter(x=>x._pending&&!noteIds.has(x.id)).concat(notes);
+    notesLoaded=true;dataLoaded=true;
+    registerTags(allItems);registerTags(allNotes);
+    rerender();
+    saveCache();
+    prefetchRemind();
+  }catch(e){
+    if(!hasData)setListStatus('불러오기 실패: '+escHtml(errText(e)));
+    else if(e.code!=='unauthorized'&&e.code!=='no_key')showToast('⚠ 최신 내용을 못 불러왔습니다: '+errText(e));
+  }
+}
+
+// 현재 화면 상태(탭/검색어/필터)를 유지한 채 다시 그린다
+function rerender(){
+  renderFilterTags();
+  renderNoteFilters();
+  const notesTab=document.getElementById('tab-notes').classList.contains('active');
+  const q=document.getElementById('global-search').value.trim();
+  const expanded=!document.getElementById('filter-row').classList.contains('collapsed');
+  if(!notesTab&&!q&&!activeTagFilters.length&&expanded){renderCards(allItems);return;}
+  refreshView();
+}
 
 // ── 리마인드 큐 ──
 let remindQueue=[];
-let remindIdx=0;
 let remindPrefetching=false;
 
 async function prefetchRemind(){
@@ -982,7 +1150,7 @@ function displayRemind(){
   const item=remindQueue[0];
   document.getElementById('remind-title').textContent=item.title||'';
   document.getElementById('remind-memo').textContent=item.memo||'';
-  document.getElementById('remind-open').onclick=()=>window.open(item.url,'_blank');
+  document.getElementById('remind-open').onclick=()=>openUrl(item.url);
   document.getElementById('remind-queue').textContent=remindQueue.length+'개 대기중';
   document.getElementById('remind-toast').classList.add('show');
 }
@@ -1027,7 +1195,7 @@ function detectTagsFromUrl(url){if(!url)return[];const d=new Set();URL_RULES.for
 
 function onUrlInput(url){
   const detected=detectTagsFromUrl(url);
-  document.getElementById('auto-tags-preview').innerHTML=detected.map(t=>`<span class="auto-tag-badge" style="background:${getTagColor(t)}">✦ ${t}</span>`).join('');
+  document.getElementById('auto-tags-preview').innerHTML=detected.map(t=>`<span class="auto-tag-badge" style="background:${getTagColor(t)}">✦ ${escHtml(t)}</span>`).join('');
   currentTags=currentTags.filter(t=>!ALL_AUTO_TAGS.has(t));
   detected.forEach(t=>{if(!currentTags.includes(t))currentTags.push(t);});
   renderTagPills('tag-box',currentTags,'removeTag');
@@ -1047,12 +1215,9 @@ function switchTab(tab,el){
   // 탭 전환 시 태그 필터 접기 + 다시 그리기 (탭별로 다른 태그 보이게)
   const filterRow=document.getElementById('filter-row');
   if(filterRow){filterRow.classList.add('collapsed');renderFilterTags();}
-  // 탭 전환 시 검색어/필터 유지 - 전환된 탭에서 같은 조건으로 다시 적용
-  if(tab==='notes'){loadNotes();if(notesLoaded)refreshView();}
-  else refreshView();
+  // 검색어/필터는 유지 - 전환된 탭에서 같은 조건으로 다시 적용 (메모도 이미 받아둔 것을 바로 보여줌)
+  refreshView();
 }
-
-function showToast(msg){const t=document.getElementById('toast-msg');t.textContent=msg;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2500);}
 
 // ── 태그 ──
 function renderTagPills(boxId,tags,removeFunc){
@@ -1095,24 +1260,27 @@ function showTagDropdown(ddId,val,excludeTags,addFunc){
   const sorted=Object.entries(tagMap).sort((a,b)=>a[0].localeCompare(b[0],'ko'));
   const filtered=sorted.filter(([t])=>!excludeTags.includes(t)&&(!val||t.includes(val)));
   if(!filtered.length){dd.classList.remove('show');return;}
-  dd.innerHTML=filtered.map(([tag,cnt])=>`<div class="tag-dropdown-item" onclick="${addFunc.name}('${tag}')"><span class="tag-dot" style="background:${getTagColor(tag)}"></span><span>${escHtml(tag)}</span><span class="tag-cnt">${cnt}</span></div>`).join('');
+  // 태그 글자를 코드에 끼워 넣지 않고, 요소에 직접 연결한다 (특수문자가 들어간 태그도 안전)
+  dd.innerHTML='';
+  filtered.forEach(([tag,cnt])=>{
+    const row=document.createElement('div');
+    row.className='tag-dropdown-item';
+    row.innerHTML=`<span class="tag-dot" style="background:${getTagColor(tag)}"></span><span>${escHtml(tag)}</span><span class="tag-cnt">${cnt}</span>`;
+    row.onclick=()=>addFunc(tag);
+    dd.appendChild(row);
+  });
   dd.classList.add('show');
 }
 function getTagMap(){
   const m={};
-  // 현재 활성 탭 확인
+  const count=list=>list.forEach(x=>splitTags(x.tags).forEach(t=>{m[t]=(m[t]||0)+1;}));
   const notesTabActive=document.getElementById('tab-notes')?.classList.contains('active');
   if(notesTabActive){
     // 메모 탭: 메모 태그만
-    if(typeof allNotes!=='undefined'){
-      allNotes.forEach(n=>{if(!n.tags)return;n.tags.split(',').map(t=>t.trim()).filter(Boolean).forEach(t=>{m[t]=(m[t]||0)+1;});});
-    }
+    count(allNotes);
   }else{
     // 링크 탭 (기본): 링크 + 메모 태그 둘 다
-    allItems.forEach(item=>{if(!item.tags)return;item.tags.split(',').map(t=>t.trim()).filter(Boolean).forEach(t=>{m[t]=(m[t]||0)+1;});});
-    if(typeof allNotes!=='undefined'){
-      allNotes.forEach(n=>{if(!n.tags)return;n.tags.split(',').map(t=>t.trim()).filter(Boolean).forEach(t=>{m[t]=(m[t]||0)+1;});});
-    }
+    count(allItems);count(allNotes);
   }
   return m;
 }
@@ -1133,20 +1301,20 @@ document.addEventListener('click',e=>{
   }
 });
 
-// ── 저장 (낙관적 업데이트: 서버 응답 안 기다리고 즉시 화면 반영) ──
+// ── 저장 (낙관적 업데이트: 화면에 먼저 반영하고, 서버가 실패했다고 하면 되돌림) ──
 async function saveContent(){
   const url=document.getElementById('inp-url').value.trim();
   const title=document.getElementById('inp-title').value.trim();
   const memo=document.getElementById('inp-memo').value.trim();
-  const tags=currentTags.join(', ');
+  const tagList=currentTags.slice();
+  const tags=tagList.join(', ');
   if(!url||!title){showToast('URL과 제목은 필수입니다');return;}
-  const date=new Date().toISOString().slice(0,10);
 
-  // 1. 화면에 바로 추가 (서버 응답 안 기다림)
-  const newItem={url,title,tags,date,memo,_pending:true};
+  // 1. 화면에 바로 추가
+  const newItem={id:newId(),url,title,tags,date:today(),memo,_pending:true};
   allItems.unshift(newItem);
-  if(newItem.tags)newItem.tags.split(',').map(t=>t.trim()).filter(Boolean).forEach(t=>getTagColor(t));
-  renderFilterTags();renderCards(allItems,{limit:currentLimit});
+  registerTags([newItem]);
+  rerender();
 
   // 2. 폼 즉시 비우기
   document.getElementById('inp-url').value='';
@@ -1154,50 +1322,25 @@ async function saveContent(){
   document.getElementById('inp-memo').value='';
   document.getElementById('auto-tags-preview').innerHTML='';
   currentTags=[];renderTagPills('tag-box',currentTags,'removeTag');
-  showToast('✓ 저장 중...');
+  showToast('저장 중...');
 
-  // 3. 백그라운드로 서버에 저장
+  // 3. 서버에 저장하고 결과 확인
   try{
-    await fetch(API,{method:'POST',mode:'no-cors',headers:{'Content-Type':'application/json'},body:JSON.stringify({url,title,tags,date,memo})});
-    // 성공: pending 플래그 제거만 (전체 리로드 안 함)
-    newItem._pending=false;
+    await api('addLink',{item:{id:newItem.id,url,title,tags,date:newItem.date,memo}});
+    delete newItem._pending;
+    saveCache();
     showToast('✓ 저장 완료');
   }catch(e){
-    // 실패: 추가했던 항목 제거 + 토스트
+    // 실패: 화면에서 빼고, 입력했던 내용을 폼에 되돌려 놓는다
     const idx=allItems.indexOf(newItem);
-    if(idx>-1){allItems.splice(idx,1);renderCards(allItems,{limit:currentLimit});}
-    showToast('⚠ 저장 실패. 다시 시도해주세요');
-  }
-}
-
-// ── 불러오기 ──
-async function loadContent(){
-  // 1. 캐시 즉시 표시 (있으면)
-  let hasCachedData=false;
-  try{
-    const cached=localStorage.getItem('muse_items_cache');
-    if(cached){
-      allItems=JSON.parse(cached);
-      allItems.forEach(item=>{if(item.tags)item.tags.split(',').map(t=>t.trim()).filter(Boolean).forEach(t=>getTagColor(t));});
-      renderFilterTags();renderCards(allItems,{limit:currentLimit});
-      hasCachedData=true;
+    if(idx>-1)allItems.splice(idx,1);
+    rerender();
+    const u=document.getElementById('inp-url'),t=document.getElementById('inp-title'),m=document.getElementById('inp-memo');
+    if(!u.value&&!t.value&&!m.value){
+      u.value=url;t.value=title;m.value=memo;
+      currentTags=tagList;renderTagPills('tag-box',currentTags,'removeTag');
     }
-  }catch(e){}
-  // 캐시 없으면 로딩 메시지
-  if(!hasCachedData){
-    document.getElementById('content-grid').innerHTML='<div class="status-msg"><span class="loading"></span> 불러오는 중...</div>';
-  }
-  // 2. 서버에서 새 데이터 받기 (백그라운드)
-  try{
-    const res=await fetch(API+'?action=get');
-    allItems=await res.json();allItems.reverse();
-    allItems.forEach(item=>{if(item.tags)item.tags.split(',').map(t=>t.trim()).filter(Boolean).forEach(t=>getTagColor(t));});
-    activeTagFilters=[];renderFilterTags();renderCards(allItems,{limit:currentLimit});
-    // 3. 새 데이터를 캐시에 저장
-    try{localStorage.setItem('muse_items_cache',JSON.stringify(allItems));}catch(e){}
-    prefetchRemind();
-  }catch(e){
-    if(!hasCachedData)document.getElementById('content-grid').innerHTML='<div class="status-msg">불러오기 실패. 새로고침해주세요.</div>';
+    showToast('⚠ 저장 실패: '+errText(e));
   }
 }
 
@@ -1206,12 +1349,10 @@ function getCoOccurrence(activeTags){
   // 활성 태그를 모두 포함하는 아이템들에서, 다른 태그가 함께 등장한 횟수 집계
   const co={};
   const notesTabActive=document.getElementById('tab-notes')?.classList.contains('active');
-  const sources=[];
-  if(notesTabActive){if(typeof allNotes!=='undefined')sources.push(...allNotes);}
-  else{sources.push(...allItems);if(typeof allNotes!=='undefined')sources.push(...allNotes);}
+  const sources=notesTabActive?allNotes:allItems.concat(allNotes);
   sources.forEach(item=>{
-    if(!item.tags)return;
-    const itemTags=item.tags.split(',').map(t=>t.trim()).filter(Boolean);
+    const itemTags=splitTags(item.tags);
+    if(!itemTags.length)return;
     if(activeTags.every(t=>itemTags.includes(t))){
       itemTags.forEach(t=>{if(!activeTags.includes(t))co[t]=(co[t]||0)+1;});
     }
@@ -1262,7 +1403,8 @@ function clearTagFilters(){activeTagFilters=[];renderFilterTags();applyTagFilter
 function applyTagFilter(){
   // 검색어가 있으면 검색 결과와 교집합, 없으면 태그 필터만 적용
   const q=document.getElementById('global-search').value.trim();
-  if(!q&&!activeTagFilters.length){renderCards(allItems);return;}
+  const notesTab=document.getElementById('tab-notes').classList.contains('active');
+  if(!notesTab&&!q&&!activeTagFilters.length){renderCards(allItems);return;}
   refreshView();
 }
 function toggleFilterRow(){
@@ -1301,8 +1443,7 @@ function doSearch(q){
 // 검색어 + 태그 필터 + 카테고리를 교집합으로 적용해 현재 탭을 다시 그림
 function matchesTags(tagStr){
   if(!activeTagFilters.length)return true;
-  if(!tagStr)return false;
-  const ts=tagStr.split(',').map(t=>t.trim());
+  const ts=splitTags(tagStr);
   return activeTagFilters.every(t=>ts.includes(t));
 }
 function refreshView(){
@@ -1310,9 +1451,10 @@ function refreshView(){
   const ql=q.toLowerCase();
   const notesTabActive=document.getElementById('tab-notes').classList.contains('active');
   if(notesTabActive){
+    if(!notesLoaded)return; // 아직 받는 중이면 '불러오는 중' 표시를 그대로 둔다
     // 메모 탭: 검색어 ∩ 카테고리 ∩ 태그 (검색은 본문만, 태그/카테고리는 필터로)
     let notes=allNotes;
-    if(ql)notes=notes.filter(n=>(n.body||'').toLowerCase().includes(ql));
+    if(ql)notes=notes.filter(n=>String(n.body||'').toLowerCase().includes(ql));
     if(activeNoteCategory)notes=notes.filter(n=>n.category===activeNoteCategory);
     notes=notes.filter(n=>matchesTags(n.tags));
     if(q){
@@ -1331,7 +1473,7 @@ function refreshView(){
   }else{
     // 링크 탭: 검색어 ∩ 태그 (검색은 제목/메모/URL만, 태그는 필터로)
     let items=allItems;
-    if(ql)items=items.filter(item=>(item.title||'').toLowerCase().includes(ql)||(item.memo||'').toLowerCase().includes(ql)||(item.url||'').toLowerCase().includes(ql));
+    if(ql)items=items.filter(item=>String(item.title||'').toLowerCase().includes(ql)||String(item.memo||'').toLowerCase().includes(ql)||String(item.url||'').toLowerCase().includes(ql));
     items=items.filter(item=>matchesTags(item.tags));
     if(q){
       document.getElementById('add-form-card').style.display='none';
@@ -1346,16 +1488,6 @@ function refreshView(){
     }
   }
 }
-function renderSearchCards(linkItems){
-  const grid=document.getElementById('content-grid');
-  document.getElementById('count-label').textContent=`${linkItems.length}개의 지혜`;
-  if(!linkItems.length){grid.innerHTML='<div class="status-msg">검색 결과가 없습니다</div>';return;}
-  grid.innerHTML=linkItems.map(item=>{
-    const realIdx=allItems.indexOf(item);
-    const tags=item.tags?item.tags.split(',').map(t=>t.trim()).filter(t=>t&&!HIDDEN_TAGS.has(t)):[];
-    return`<div class="card"><div class="card-header"><div class="card-type">${getType(item.url)}</div><div><button class="card-open" onclick="event.stopPropagation();window.open('${escHtml(item.url)}','_blank')" aria-label="바로 열기" title="바로 열기">↗</button><button class="card-edit" onclick="event.stopPropagation();openEdit(${realIdx})" aria-label="수정">⋯</button></div></div><div class="card-title" onclick="openPreview(${realIdx})">${escHtml(item.title)}</div>${item.memo?`<div class="card-memo" onclick="openPreview(${realIdx})" style="cursor:pointer;">${escHtml(item.memo)}</div>`:''}<div class="card-footer"><div class="card-tags">${tags.map(t=>tagBadgeHtml(t)).join('')}</div></div></div>`;
-  }).join('');
-}
 function clearSearch(){
   document.getElementById('global-search').value='';
   document.getElementById('search-banner').classList.remove('show');
@@ -1366,100 +1498,119 @@ function clearSearch(){
   refreshView();
 }
 
+// ── 카드 렌더 ──
+// 버튼에는 항목 id만 적어 두고, 실제 동작은 아래 클릭 처리기에서 id로 항목을 찾아 실행한다
+function cardHtml(item){
+  const id=escHtml(item.id);
+  const tags=splitTags(item.tags).filter(t=>!HIDDEN_TAGS.has(t));
+  return`<div class="card"><div class="card-header"><div class="card-type">${getType(item.url)}</div><div><button class="card-open" data-act="open" data-id="${id}" aria-label="바로 열기" title="바로 열기">↗</button><button class="card-edit" data-act="edit" data-id="${id}" aria-label="수정">⋯</button></div></div><div class="card-title" data-act="preview" data-id="${id}">${escHtml(item.title)}</div>${item.memo?`<div class="card-memo" data-act="preview" data-id="${id}" style="cursor:pointer;">${escHtml(item.memo)}</div>`:''}<div class="card-footer"><div class="card-tags">${tags.map(t=>tagBadgeHtml(t)).join('')}</div></div></div>`;
+}
+function renderCards(items,opts){
+  const grid=document.getElementById('content-grid');
+  const limited=opts&&opts.limit?items.slice(0,opts.limit):items;
+  document.getElementById('count-label').textContent=`${items.length}개의 지혜`;
+  document.getElementById('show-all-wrap').style.display=(opts&&opts.limit&&items.length>opts.limit)?'block':'none';
+  if(!limited.length){grid.innerHTML='<div class="status-msg">저장된 콘텐츠가 없습니다</div>';return;}
+  grid.innerHTML=limited.map(cardHtml).join('');
+}
+function renderSearchCards(linkItems){
+  const grid=document.getElementById('content-grid');
+  document.getElementById('count-label').textContent=`${linkItems.length}개의 지혜`;
+  document.getElementById('show-all-wrap').style.display='none';
+  if(!linkItems.length){grid.innerHTML='<div class="status-msg">검색 결과가 없습니다</div>';return;}
+  grid.innerHTML=linkItems.map(cardHtml).join('');
+}
+document.getElementById('content-grid').addEventListener('click',e=>{
+  const el=e.target.closest('[data-act]');if(!el)return;
+  const id=el.dataset.id;
+  if(el.dataset.act==='open'){const item=findItem(id);if(item)openUrl(item.url);}
+  else if(el.dataset.act==='edit')openEdit(id);
+  else if(el.dataset.act==='preview')openPreview(id);
+});
+
 // ── 미리보기 모달 ──
-let previewIdx=-1;
-function openPreview(idx){
-  const item=allItems[idx];if(!item)return;
-  previewIdx=idx;
+let previewId=null;
+function openPreview(id){
+  const item=findItem(id);if(!item)return;
+  previewId=id;
   document.getElementById('preview-type').textContent=getType(item.url);
   document.getElementById('preview-title').textContent=item.title||'';
   const memoEl=document.getElementById('preview-memo');
   if(item.memo){memoEl.textContent=item.memo;memoEl.style.display='';}else{memoEl.style.display='none';}
-  const tags=item.tags?item.tags.split(',').map(t=>t.trim()).filter(t=>t&&!HIDDEN_TAGS.has(t)):[];
+  const tags=splitTags(item.tags).filter(t=>!HIDDEN_TAGS.has(t));
   document.getElementById('preview-tags').innerHTML=tags.map(t=>tagBadgeHtml(t)).join('');
   document.getElementById('preview-url').textContent=item.url||'';
-  document.getElementById('preview-open-btn').onclick=()=>{window.open(item.url,'_blank');closePreview();};
+  document.getElementById('preview-open-btn').onclick=()=>{openUrl(item.url);closePreview();};
   document.getElementById('preview-modal').classList.add('show');
 }
 function closePreview(){document.getElementById('preview-modal').classList.remove('show');}
-function openPreviewEdit(){const i=previewIdx;closePreview();if(i>=0)openEdit(i);}
-
-// ── 카드 렌더 ──
-function renderCards(items,opts){
-  const grid=document.getElementById('content-grid');
-  const limited=opts&&opts.limit?items.slice(0,opts.limit):items;
-  const countLabel=document.getElementById('count-label');
-  countLabel.textContent=`${items.length}개의 지혜`;
-  if(opts&&opts.limit&&items.length>opts.limit){
-    document.getElementById('show-all-wrap').style.display='block';
-  }else{
-    const showAll=document.getElementById('show-all-wrap');
-    if(showAll)showAll.style.display='none';
-  }
-  if(!limited.length){grid.innerHTML='<div class="status-msg">저장된 콘텐츠가 없습니다</div>';return;}
-  grid.innerHTML=limited.map(item=>{
-    const realIdx=allItems.indexOf(item);
-    const tags=item.tags?item.tags.split(',').map(t=>t.trim()).filter(t=>t&&!HIDDEN_TAGS.has(t)):[];
-    return`<div class="card"><div class="card-header"><div class="card-type">${getType(item.url)}</div><div><button class="card-open" onclick="event.stopPropagation();window.open('${escHtml(item.url)}','_blank')" aria-label="바로 열기" title="바로 열기">↗</button><button class="card-edit" onclick="event.stopPropagation();openEdit(${realIdx})" aria-label="수정">⋯</button></div></div><div class="card-title" onclick="openPreview(${realIdx})">${escHtml(item.title)}</div>${item.memo?`<div class="card-memo" onclick="openPreview(${realIdx})" style="cursor:pointer;">${escHtml(item.memo)}</div>`:''}<div class="card-footer"><div class="card-tags">${tags.map(t=>tagBadgeHtml(t)).join('')}</div></div></div>`;
-  }).join('');
-}
+function openPreviewEdit(){const id=previewId;closePreview();if(id)openEdit(id);}
 
 // ── 수정 모달 ──
-function openEdit(idx){
-  const item=allItems[idx];
-  document.getElementById('edit-idx').value=idx;
+function openEdit(id){
+  const item=findItem(id);if(!item)return;
+  if(item._pending){showToast('저장 중입니다. 잠시 후 다시 눌러주세요');return;}
+  document.getElementById('edit-idx').value=item.id;
   document.getElementById('edit-url').value=item.url||'';
   document.getElementById('edit-title').value=item.title||'';
   document.getElementById('edit-memo').value=item.memo||'';
   document.getElementById('edit-date-info').textContent=item.date?`저장일: ${formatDate(item.date)}`:'';
-  editTags=item.tags?item.tags.split(',').map(t=>t.trim()).filter(Boolean):[];
+  editTags=splitTags(item.tags);
   renderTagPills('edit-tag-box',editTags,'removeEditTag');
   document.getElementById('edit-modal').classList.add('show');
 }
 function closeModal(){document.getElementById('edit-modal').classList.remove('show');editTags=[];}
 async function saveEdit(){
-  const idx=parseInt(document.getElementById('edit-idx').value);
+  const id=document.getElementById('edit-idx').value;
+  const item=findItem(id);
+  if(!item){closeModal();return;}
   const url=document.getElementById('edit-url').value.trim();
   const title=document.getElementById('edit-title').value.trim();
   const memo=document.getElementById('edit-memo').value.trim();
   const tags=editTags.join(', ');
   if(!title){showToast('제목은 필수입니다');return;}
-  const rowNum=allItems.length-idx+1;
+  // 1. 화면 즉시 갱신 (실패하면 되돌릴 수 있게 이전 값 보관)
+  const before={url:item.url,title:item.title,tags:item.tags,memo:item.memo};
+  Object.assign(item,{url,title,tags,memo});
+  registerTags([item]);
+  closeModal();
+  rerender();
+  showToast('수정 중...');
+  // 2. 서버에 반영하고 결과 확인
   try{
-    await fetch(API,{method:'POST',mode:'no-cors',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'update',row:rowNum,url,title,tags,memo})});
-    allItems[idx].url=url;allItems[idx].title=title;allItems[idx].tags=tags;allItems[idx].memo=memo;
-    closeModal();showToast('✓ 수정되었습니다');
-    editTags.forEach(t=>getTagColor(t));renderFilterTags();
-    applyTagFilter();
-  }catch(e){showToast('수정 실패.');}
+    await api('updateLink',{id,url,title,tags,memo});
+    saveCache();
+    showToast('✓ 수정 완료');
+  }catch(e){
+    Object.assign(item,before);
+    rerender();
+    showToast('⚠ 수정 실패: '+errText(e));
+  }
 }
 async function deleteFromEdit(){
   if(!confirm('이 항목을 삭제하시겠습니까?'))return;
-  const idx=parseInt(document.getElementById('edit-idx').value);
-  const rowNum=allItems.length-idx+1;
+  const id=document.getElementById('edit-idx').value;
+  const idx=allItems.findIndex(x=>x.id===id);
+  closeModal();
+  if(idx<0)return;
   // 화면 즉시 제거
   const removed=allItems.splice(idx,1)[0];
-  closeModal();
-  renderFilterTags();
-  if(activeTagFilters.length){applyTagFilter();}else{renderCards(allItems,{limit:currentLimit});}
-  showToast('✓ 삭제 중...');
+  rerender();
+  showToast('삭제 중...');
   try{
-    await fetch(API,{method:'POST',mode:'no-cors',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'delete',row:rowNum})});
+    await api('deleteLink',{id});
+    saveCache();
     showToast('✓ 삭제 완료');
-    try{localStorage.setItem('muse_items_cache',JSON.stringify(allItems));}catch(e){}
   }catch(e){
-    allItems.splice(idx,0,removed);
-    renderCards(allItems,{limit:currentLimit});
-    showToast('⚠ 삭제 실패');
+    if(e.code==='not_found'){saveCache();showToast('이미 삭제된 항목입니다');return;}
+    allItems.splice(Math.min(idx,allItems.length),0,removed);
+    rerender();
+    showToast('⚠ 삭제 실패: '+errText(e));
   }
 }
 document.getElementById('edit-modal').addEventListener('click',e=>{if(e.target===document.getElementById('edit-modal'))closeModal();});
 
 // ── 메모 ──
-let allNotes=[],notesLoaded=false,activeNoteCategory=null,currentNoteTags=[],editNoteTags=[];
-const NOTE_CATEGORIES=['아이디어','명언','영감','음식','일반'];
-const NOTE_CAT_ICONS={'아이디어':'💡','명언':'💬','영감':'✨','음식':'🍔','일반':'📝'};
-
 // 메모 태그 입력
 function onNoteTagInput(val){showTagDropdown('nt-tag-dropdown',val,currentNoteTags,addNoteTag);}
 function onNoteTagKey(e){
@@ -1476,52 +1627,44 @@ function onNoteTagBlur(e){
 function addNoteTag(tag){tag=tag.trim();if(!tag||currentNoteTags.includes(tag))return;currentNoteTags.push(tag);getTagColor(tag);renderTagPills('nt-tag-box',currentNoteTags,'removeNoteTag');document.getElementById('nt-tag-real').value='';document.getElementById('nt-tag-dropdown').classList.remove('show');}
 function removeNoteTag(i){currentNoteTags.splice(i,1);renderTagPills('nt-tag-box',currentNoteTags,'removeNoteTag');}
 
-// 메모 저장 (구글 시트)
+// 메모 저장
 async function saveNote(){
   const body=document.getElementById('nt-body').value.trim();
   const category=document.getElementById('nt-category').value;
-  const tags=currentNoteTags.join(', ');
+  const tagList=currentNoteTags.slice();
+  const tags=tagList.join(', ');
   if(!body){showToast('메모 내용을 입력해주세요');return;}
-  const date=new Date().toISOString().slice(0,10);
 
-  // 1. 화면 즉시 추가 (서버 응답 안 기다림)
-  const newNote={body,category,tags,date,row:-1,_pending:true};
+  // 1. 화면 즉시 추가 (id를 화면에서 바로 만들어 붙이므로, 저장 직후에도 수정·삭제 가능)
+  const newNote={id:newId(),title:'',body,category,tags,date:today(),_pending:true};
   allNotes.unshift(newNote);
-  if(tags)tags.split(',').map(t=>t.trim()).filter(Boolean).forEach(t=>getTagColor(t));
+  registerTags([newNote]);
   notesLoaded=true;
-  renderNoteFilters();
-  renderNotes(activeNoteCategory?allNotes.filter(n=>n.category===activeNoteCategory):allNotes);
+  rerender();
 
   // 2. 폼 즉시 비우기
   document.getElementById('nt-body').value='';
   document.getElementById('nt-category').value='아이디어';
   currentNoteTags=[];renderTagPills('nt-tag-box',currentNoteTags,'removeNoteTag');
-  showToast('✓ 저장 중...');
+  showToast('저장 중...');
 
-  // 3. 백그라운드 저장
+  // 3. 서버에 저장하고 결과 확인
   try{
-    await fetch(API,{method:'POST',mode:'no-cors',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'saveNote',title:'',body,category,tags,date})});
+    await api('addNote',{id:newNote.id,body,category,tags,date:newNote.date});
+    delete newNote._pending;
+    saveCache();
     showToast('✓ 저장 완료');
-    // 다시 로드 안 함 (속도 우선) — 새로고침 시 row 받아옴
   }catch(e){
     const idx=allNotes.indexOf(newNote);
-    if(idx>-1){allNotes.splice(idx,1);renderNotes(allNotes);}
-    showToast('⚠ 저장 실패');
+    if(idx>-1)allNotes.splice(idx,1);
+    rerender();
+    const b=document.getElementById('nt-body');
+    if(!b.value){
+      b.value=body;document.getElementById('nt-category').value=category;
+      currentNoteTags=tagList;renderTagPills('nt-tag-box',currentNoteTags,'removeNoteTag');
+    }
+    showToast('⚠ 저장 실패: '+errText(e));
   }
-}
-
-// 메모 불러오기
-async function loadNotes(){
-  document.getElementById('notes-list').innerHTML='<div class="status-msg"><span class="loading"></span> 불러오는 중...</div>';
-  try{
-    const res=await fetch(API+'?action=getNotes');
-    allNotes=await res.json();allNotes.reverse();
-    allNotes.forEach(n=>{if(n.tags)n.tags.split(',').map(t=>t.trim()).filter(Boolean).forEach(t=>getTagColor(t));});
-    notesLoaded=true;
-    renderNoteFilters();
-    // 검색어/카테고리/태그 필터 상태를 유지하며 새 데이터로 다시 그림
-    refreshView();
-  }catch(e){document.getElementById('notes-list').innerHTML='<div class="status-msg">불러오기 실패. 새로고침해주세요.</div>';}
 }
 
 // 카테고리 필터
@@ -1555,91 +1698,102 @@ function renderNotes(notes){
   list.innerHTML=notes.map(n=>{
     const cat=n.category||'일반';
     const icon=NOTE_CAT_ICONS[cat]||'📝';
-    const tagsHtml=n.tags?n.tags.split(',').map(t=>t.trim()).filter(Boolean).map(t=>tagBadgeHtml(t)).join(''):'';
+    const catClass=NOTE_CATEGORIES.includes(cat)?' note-cat-'+cat:'';
+    const id=escHtml(n.id);
+    const tagsHtml=splitTags(n.tags).map(t=>tagBadgeHtml(t)).join('');
     return `
     <div class="note-card">
       <div class="note-header">
-        <span class="note-category-badge note-cat-${cat}">${icon} ${escHtml(cat)}</span>
-        <button class="card-edit" onclick="openNoteEdit(${n.row})" aria-label="수정">⋯</button>
+        <span class="note-category-badge${catClass}">${icon} ${escHtml(cat)}</span>
+        <button class="card-edit" data-act="edit" data-id="${id}" aria-label="수정">⋯</button>
       </div>
       <div class="note-body">${linkifyText(n.body)}</div>
       <div class="note-footer">
         <div class="note-tags">${tagsHtml}</div>
         <div class="note-actions">
-          <button class="note-action-btn delete" onclick="deleteNote(${n.row})">삭제</button>
+          <button class="note-action-btn delete" data-act="delete" data-id="${id}">삭제</button>
         </div>
       </div>
     </div>`;
   }).join('');
 }
+document.getElementById('notes-list').addEventListener('click',e=>{
+  const el=e.target.closest('[data-act]');if(!el)return;
+  if(el.dataset.act==='edit')openNoteEdit(el.dataset.id);
+  else if(el.dataset.act==='delete')deleteNote(el.dataset.id);
+});
 
 // 메모 삭제
 function deleteNoteFromEdit(){
-  const row=parseInt(document.getElementById('edit-note-row').value);
+  const id=document.getElementById('edit-note-row').value;
   closeNoteModal();
-  deleteNote(row);
+  deleteNote(id);
 }
-async function deleteNote(row){
+async function deleteNote(id){
+  const idx=allNotes.findIndex(n=>n.id===id);
+  if(idx<0)return;
+  if(allNotes[idx]._pending){showToast('저장 중입니다. 잠시 후 다시 눌러주세요');return;}
   if(!confirm('이 메모를 삭제하시겠습니까?'))return;
 
   // 1. 화면에서 즉시 제거
-  const idx=allNotes.findIndex(n=>n.row===row);
-  let removedNote=null;
-  if(idx>-1){removedNote=allNotes.splice(idx,1)[0];}
-  renderNoteFilters();
-  renderNotes(activeNoteCategory?allNotes.filter(n=>n.category===activeNoteCategory):allNotes);
-  showToast('✓ 삭제 중...');
+  const removed=allNotes.splice(idx,1)[0];
+  rerender();
+  showToast('삭제 중...');
 
-  // 2. 백그라운드 삭제
+  // 2. 서버에서 삭제하고 결과 확인
   try{
-    await fetch(API,{method:'POST',mode:'no-cors',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'deleteNote',row})});
+    await api('deleteNote',{id});
+    saveCache();
     showToast('✓ 삭제 완료');
   }catch(e){
-    // 실패 시 복구
-    if(removedNote)allNotes.splice(idx,0,removedNote);
-    renderNotes(allNotes);
-    showToast('⚠ 삭제 실패');
+    if(e.code==='not_found'){saveCache();showToast('이미 삭제된 메모입니다');return;}
+    allNotes.splice(Math.min(idx,allNotes.length),0,removed);
+    rerender();
+    showToast('⚠ 삭제 실패: '+errText(e));
   }
 }
 
 // ── 메모 수정 모달 ──
-function openNoteEdit(row){
-  const n=allNotes.find(x=>x.row===row);
+function openNoteEdit(id){
+  const n=findNote(id);
   if(!n){showToast('메모를 찾을 수 없습니다');return;}
-  document.getElementById('edit-note-row').value=row;
+  if(n._pending){showToast('저장 중입니다. 잠시 후 다시 눌러주세요');return;}
+  document.getElementById('edit-note-row').value=n.id;
   document.getElementById('edit-nt-category').value=n.category||'아이디어';
   document.getElementById('edit-nt-body').value=n.body||'';
   document.getElementById('edit-note-date-info').textContent=n.date?`저장일: ${formatDate(n.date)}`:'';
-  editNoteTags=n.tags?n.tags.split(',').map(t=>t.trim()).filter(Boolean):[];
+  editNoteTags=splitTags(n.tags);
   renderTagPills('edit-nt-tag-box',editNoteTags,'removeEditNoteTag');
   document.getElementById('edit-note-modal').classList.add('show');
 }
 function closeNoteModal(){document.getElementById('edit-note-modal').classList.remove('show');editNoteTags=[];}
 async function saveNoteEdit(){
-  const row=parseInt(document.getElementById('edit-note-row').value);
+  const id=document.getElementById('edit-note-row').value;
   const body=document.getElementById('edit-nt-body').value.trim();
   const category=document.getElementById('edit-nt-category').value;
   const tags=editNoteTags.join(', ');
   if(!body){showToast('메모 내용을 입력해주세요');return;}
+  const note=findNote(id);
+  if(!note){closeNoteModal();return;}
 
-  // 1. 화면 즉시 갱신
-  const note=allNotes.find(n=>n.row===row);
-  if(note){
-    note.body=body;
-    note.category=category;
-    note.tags=tags;
-    if(tags)tags.split(',').map(t=>t.trim()).filter(Boolean).forEach(t=>getTagColor(t));
-    renderNoteFilters();
-    renderNotes(activeNoteCategory?allNotes.filter(n=>n.category===activeNoteCategory):allNotes);
-  }
+  // 1. 화면 즉시 갱신 (실패하면 되돌릴 수 있게 이전 값 보관)
+  const before={body:note.body,category:note.category,tags:note.tags};
+  Object.assign(note,{body,category,tags});
+  registerTags([note]);
   closeNoteModal();
-  showToast('✓ 수정 중...');
+  rerender();
+  showToast('수정 중...');
 
-  // 2. 백그라운드 저장
+  // 2. 서버에 반영하고 결과 확인
   try{
-    await fetch(API,{method:'POST',mode:'no-cors',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'updateNote',row,body,category,tags})});
+    await api('updateNote',{id,body,category,tags});
+    saveCache();
     showToast('✓ 수정 완료');
-  }catch(e){showToast('⚠ 수정 실패');}
+  }catch(e){
+    Object.assign(note,before);
+    rerender();
+    showToast('⚠ 수정 실패: '+errText(e));
+  }
 }
 document.getElementById('edit-note-modal').addEventListener('click',e=>{if(e.target===document.getElementById('edit-note-modal'))closeNoteModal();});
 
@@ -1674,12 +1828,9 @@ function getType(url){
   if(/tistory|naver.*blog|brunch|medium/i.test(url))return'BLOG';
   return'LINK';
 }
-function escHtml(str){if(!str)return'';return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
-function formatDate(d){if(!d)return'';const s=String(d);const m=s.match(/(\d{4})-(\d{2})-(\d{2})/);if(m)return`${m[1]}.${m[2]}.${m[3]}`;return s;}
-function linkifyText(str){if(!str)return'';return escHtml(str).replace(/(https?:\/\/[^\s<]+)/g,'<a href="$1" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:underline;word-break:break-all;">$1</a>');}
 
-// 기존 localStorage 리뷰 데이터 정리 (v9에서 사용하던 키)
-try{localStorage.removeItem('muse_reviews');}catch(e){}
+// 예전 버전이 쓰던 저장 데이터 정리 (id가 없는 옛 캐시는 더 이상 쓰지 않음)
+try{localStorage.removeItem('muse_reviews');localStorage.removeItem('muse_items_cache');}catch(e){}
 
 // ── 공유 타겟 처리: URL 파라미터 파싱 ──
 // Android 공유 시트에서 공유하면 ?url=... 또는 ?text=... 로 들어옴
@@ -1728,7 +1879,7 @@ if('serviceWorker' in navigator){
   });
 }
 
-loadContent();
+loadAll();
 </script>
 </body>
 </html>
